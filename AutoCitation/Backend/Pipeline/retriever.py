@@ -42,10 +42,43 @@ RETRY_BACKOFF_SECONDS = 1.5
 TOP_K_ARTICLES = 2
 
 # doc_content_chars_max: Hard character ceiling per fetched Wikipedia article.
-# Wikipedia articles can exceed 100k characters. Uncapped retrieval would
-# overflow the reasoning model's context window on 7-8B parameter local models.
-# 4000 characters ≈ ~800 tokens, a safe ceiling for local inference.
-DOC_CONTENT_CHARS_MAX = 4000
+#
+# RAISED FROM 4000, WHICH WAS GUARDING A DOOR THAT WAS ALREADY LOCKED.
+#
+# The original reasoning was that uncapped retrieval would overflow an 8B
+# model's context window. It cannot: TOP_K_CHUNKS decides how much text reaches
+# the verifier, and that is two chunks — about 1000 characters — however long
+# the article is. The cap sat UPSTREAM of a selection stage that already bounds
+# the output, so the only thing it actually did was delete most of every source
+# before anything had a chance to score it.
+#
+# And it deleted the same part every time. The ceiling is applied AT FETCH TIME,
+# before the query is consulted, so every query against one article receives an
+# identical opening window:
+#
+#   "The blue whale is the largest animal ever known to have lived."
+#       query 'largest animal'                    -> answered from the window
+#   "The African bush elephant is the largest living land animal on Earth."
+#       query 'largest terrestrial land animal'   -> NOT ENOUGH INFO
+#
+# Both facts retrieved 'Largest and heaviest animals'. Both got its first 4000
+# characters, which are about the whale. The sentence naming the elephant sits
+# further down the same article and was never fetched, so it could not be
+# chunked, could not be scored, and could not be selected. Retrieval restarts
+# per claim — correctly — but restarting a search over a truncated corpus finds
+# the same nothing each time.
+#
+# 20000 characters covers the body of most articles. The cost is more Python
+# string work in chunk_articles and score_chunks: no extra network request (the
+# API returns the extract regardless), and not one additional token to a model.
+#
+# TWO CONSEQUENCES WORTH WATCHING. Five times as many chunks means the IDF
+# document frequencies are computed over a larger pool, so scores shift and a
+# top-2 chosen from 150 candidates is not the top-2 chosen from 30 — better
+# estimates, but not the same rankings. And the wider net makes an off-topic
+# chunk reachable that previously was not. select_top_chunks' rarest-token
+# guarantee is what holds the line there.
+DOC_CONTENT_CHARS_MAX = 20000
 
 # ── Chunk config ──────────────────────────────────────────────────────────────
 # CHUNK_SIZE: Target character length per semantic chunk.
@@ -60,9 +93,14 @@ CHUNK_SIZE = 500
 OVERLAP_SENTENCES = 1
 
 # TOP_K_CHUNKS: Maximum chunks returned to verifier.py per atomic fact.
-# AFEV paper (Section 5.5, Figure 5a) found that 1-2 evidence pieces
-# per atomic fact yields optimal verification accuracy. We use 3 as a
-# ceiling to give the verifier slight selection headroom.
+# AFEV found that 1-2 evidence pieces per atomic fact yields optimal
+# verification accuracy.
+#
+# THIS IS THE CONSTANT THAT PROTECTS THE CONTEXT WINDOW — not
+# DOC_CONTENT_CHARS_MAX above, which was raised precisely because it was
+# believed to be doing this job. Two chunks of ~500 characters is what the
+# verifier ever sees, so the article ceiling can be as generous as chunking
+# time allows without a single extra token reaching the model.
 TOP_K_CHUNKS = 2
 
 
@@ -82,7 +120,7 @@ def fetch_articles(query: str) -> list[tuple[str, str]]:
     saw — and in practice always fell back to Special:Search.
 
     Args:
-        query : clean search string produced by ner.extract_query()
+        query : clean search string produced by ner.extract_queries()
 
     Returns:
         List of (article_content, article_url) tuples.
@@ -317,7 +355,104 @@ def score_chunks(fact: str, chunks: list[tuple[str, str]]) -> list[tuple[float, 
 # ─────────────────────────────────────────────────────────────────────────────
 # STEP 4 — Top-K Chunk Selection
 # ─────────────────────────────────────────────────────────────────────────────
-def select_top_chunks(scored_chunks: list[tuple[float, str, str]]) -> tuple[list[str], str]:
+def rarest_fact_token(fact: str, chunks: list[tuple[str, str]]) -> str | None:
+    """
+    The claim token that narrows the search most, provided some chunk has it.
+
+    THE TOKEN THE EVIDENCE MUST NOT OMIT. Scoring treats tokens independently,
+    so a claim's decisive word can lose to several cheap ones. Observed:
+
+        claim     "The Empire State Building was completed in 1931."
+        selected  "...the tenth-tallest COMPLETED skyscraper in the United
+                   States, and the 59th-tallest COMPLETED skyscraper in the
+                   world. The site... was developed in 1893... In 1929, Empire
+                   State Inc. acquired the site..."
+        verdict   NOT ENOUGH INFO
+
+    'completed' twice, '1931' never. The winning chunk matched a moderately
+    rare word used as an adjective about OTHER buildings, while the chunk
+    carrying the date — the only token that could settle the claim — ranked
+    below it and was cut. The verifier answered correctly about evidence it
+    should never have been given.
+
+    Rarity is measured over the retrieved pool, the same document frequencies
+    score_chunks uses, so 'the' and 'building' weigh nothing and a year weighs
+    heavily. Tokens absent from every chunk are excluded: a guarantee that
+    cannot be satisfied is not a guarantee, and insisting on a word nobody wrote
+    would discard the top chunk for nothing.
+
+    THE TIE-BREAK IS LOAD-BEARING, AND ITS ABSENCE MADE THIS FUNCTION RETURN A
+    DIFFERENT ANSWER FROM RUN TO RUN ON IDENTICAL INPUT.
+
+    _tokenize returns a SET, `present` inherits that set's iteration order, and
+    max() returns the FIRST maximal element in the order it is given. Python
+    randomises string hashing per process by default (PYTHONHASHSEED), so set
+    iteration order — and therefore the winner of any exact tie — changed on
+    every invocation.
+
+    Measured on the fixture in Tests/retriever_test.py:
+
+        1931      df=1  idf=0.916291
+        was       df=1  idf=0.916291     <- an exact tie, not a near one
+        empire    df=3  idf=0.559616
+        state     df=3  idf=0.559616
+        building  df=3  idf=0.559616
+        the       df=3  idf=0.559616
+
+    and across 24 PYTHONHASHSEED values: 12 runs returned '1931', 12 returned
+    'was'. A 50% failure rate, invisible in any single run and unrelated to any
+    edit made near it — which is the worst way for a defect to present, because
+    it lands on whoever happens to run the suite next.
+
+    'was' is an auxiliary verb that survives _tokenize only because
+    MIN_SCORE_TOKEN_LENGTH is 3 and 'was' is exactly three characters. It
+    reached idf parity with the year because df is measured over the three
+    chunks of a test fixture, where it happens to appear in one of them. In a
+    real 30-90 chunk pool it would appear in most and sink on its own.
+
+    So the key is now a TOTAL ORDER, and each component is a claim about what
+    makes a token decisive:
+
+        idf         rarity within the retrieved pool — unchanged, still dominant
+        isdigit     a year or quantity settles a claim; a function word does not
+        len         between two words of equal rarity, the longer carries more
+        token       alphabetical, so the order is total and the result is
+                    reproducible whatever the hash seed
+
+    Only exact ties are affected. Any pair with different document frequencies
+    has different idf, so the first component still decides and no existing
+    ranking moves.
+
+    WHAT THIS DOES NOT FIX, stated so it is not mistaken for a full repair: the
+    tie-break rescues equal-idf cases only. Had '1931' appeared in two chunks
+    and 'was' in one, 'was' would win outright on rarity and no tie-break would
+    run. Excluding auxiliaries and copulas from _tokenize would close that, but
+    it is a lexicon with a wider blast radius — it changes score_chunks' document
+    frequencies too, and with them the regression baseline — so it is a separate
+    decision, not a line to slip in here.
+    """
+    fact_tokens = _tokenize(fact)
+    if not fact_tokens or not chunks:
+        return None
+
+    chunk_token_sets = [_tokenize(chunk) for chunk, _ in chunks]
+    total = len(chunk_token_sets)
+    df = Counter(t for tokens in chunk_token_sets for t in tokens)
+
+    present = [t for t in fact_tokens if df.get(t, 0) > 0]
+    if not present:
+        return None
+
+    return max(present, key=lambda t: (
+        math.log(1 + total / (1 + df[t])),
+        t.isdigit(),
+        len(t),
+        t,
+    ))
+
+
+def select_top_chunks(scored_chunks: list[tuple[float, str, str]],
+                      must_contain: str | None = None) -> tuple[list[str], str]:
     """
     Selects the top-k highest scoring chunks for delivery to verifier.py,
     plus the URL of the best-scoring chunk's article — used as the citation.
@@ -340,8 +475,35 @@ def select_top_chunks(scored_chunks: list[tuple[float, str, str]]) -> tuple[list
         print("[Retriever] No scored chunks to select from.")
         return [], ""
 
-    top      = [chunk for _, chunk, _ in scored_chunks[:TOP_K_CHUNKS]]
-    best_url = scored_chunks[0][2]
+    selected = list(scored_chunks[:TOP_K_CHUNKS])
+
+    # COVERAGE GUARANTEE for the claim's decisive token — see rarest_fact_token.
+    #
+    # Swaps the WEAKEST selection, never the strongest: the top chunk is what
+    # establishes the claim's subject and the citation URL is taken from it, so
+    # trading it away to chase one word would fix the evidence and break the
+    # source. And only when at least two slots exist, since replacing the sole
+    # chunk is not a swap, it is a different search.
+    if must_contain and len(selected) > 1:
+        needle = must_contain.lower()
+        if not any(needle in chunk.lower() for _, chunk, _ in selected):
+            replacement = next(
+                (row for row in scored_chunks[TOP_K_CHUNKS:]
+                 if needle in row[1].lower()),
+                None,
+            )
+            if replacement is not None:
+                dropped = selected[-1]
+                selected[-1] = replacement
+                print(f"[Retriever] No selected chunk contained '{must_contain}', "
+                      f"the claim's rarest term — swapped the weakest selection "
+                      f"({dropped[0]:.2f}) for one that does ({replacement[0]:.2f}).")
+            else:
+                print(f"[Retriever] '{must_contain}' is the claim's rarest term and "
+                      f"appears in no retrieved chunk at all.")
+
+    top      = [chunk for _, chunk, _ in selected]
+    best_url = selected[0][2]
 
     print(f"[Retriever] Selected {len(top)} chunk(s) for verifier.")
     return top, best_url
@@ -366,7 +528,8 @@ def fetch(fact: str) -> dict:
                                            #   deduplicated across queries
             → chunk_articles(articles)     # sentence-aware → url-tagged chunks
             → score_chunks(fact, chunks)   # token overlap → ranked chunks
-            → select_top_chunks(scored)    # top-k filter → evidence + citation
+            → select_top_chunks(scored)    # top-k + rarest-token coverage
+                                           #   → evidence + citation
 
     Args:
         fact : atomic claim string from claim_extractor
@@ -403,7 +566,9 @@ def fetch(fact: str) -> dict:
 
     chunks             = chunk_articles(articles)
     scored_chunks      = score_chunks(fact, chunks)
-    top_chunks, source = select_top_chunks(scored_chunks)
+    top_chunks, source = select_top_chunks(
+        scored_chunks, must_contain=rarest_fact_token(fact, chunks)
+    )
 
     print(
         f"[Retriever] Retrieval complete. {len(queries)} queries, "

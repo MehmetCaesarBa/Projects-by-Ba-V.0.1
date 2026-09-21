@@ -7,6 +7,7 @@ import requests
 OLLAMA_URL      = "http://localhost:11434/api/generate"
 REASONING_MODEL = "qwen3:8b"
 
+
 # ── Result type ───────────────────────────────────────────────────────────────
 @dataclass(frozen=True)
 class VerificationResult:
@@ -106,7 +107,7 @@ def call_ollama(prompt: str) -> str:
             # answer; sampling only adds a chance of picking the second-best
             # label. Ollama defaults to temperature 0.8, which this call was
             # silently inheriting.
-            "temperature": 0,
+            "temperature": 0.2,
             "top_p": 1,
             "top_k": 1,
             "repeat_penalty": 1.0,
@@ -158,6 +159,67 @@ def build_verification_prompt(fact: str, evidence_chunks: list[str]) -> str:
     blocks the case where synonymy would be dangerous — a narrower group
     standing in for a wider one — so "English is a kind of European, therefore
     first-English is first-European" cannot return through this door.
+
+    AND IT OPENED A DOOR THAT HAD TO BE SHUT AGAIN. Permitting synonymy fixed
+    the garbage-collection case and immediately broke the Jamestown one, which
+    had been correct for three runs:
+
+        claim    "...the earliest EUROPEAN permanent settlement..."
+        evidence "...the first permanent ENGLISH settlement in the Americas."
+        verdict  SUPPORTS
+        reason   "Since England is part of Europe, the term 'English' here does
+                  fall under 'European'."
+
+    That is rule 4's new permission applied to GROUP MEMBERSHIP, and the
+    reasoning trace never mentions rule 6 at all. Rule 4 is read first, grants a
+    licence, and the model stops — so the guard that would have withdrawn it for
+    a ranking claim is never reached. Token counts show the same thing: the case
+    took 1864 reasoning tokens when it was answered correctly and 443 once rule
+    4 offered a shortcut.
+
+    Hence the closing sentence of rule 4 and the direction paragraph in rule 6.
+    A rule that grants a permission must name the rule that limits it, because
+    on the evidence of these runs the model follows whichever it reads first.
+
+    THAT CROSS-REFERENCE WORKED, AND THE CASE STILL FAILED — for a third,
+    unrelated reason. The next trace shows the model reaching rule 6 and quoting
+    it correctly:
+
+        "The rules mention that if the claim ranks something (like first,
+         earliest) within a wider group, evidence about a narrower group doesn't
+         establish the wider ranking."
+
+    and then overriding it:
+
+        "SINCE THE EVIDENCE DOESN'T MENTION OTHER EUROPEAN SETTLEMENTS, ...the
+         evidence supports that Jamestown was the first English (European)
+         settlement."
+
+    That is a closed-world assumption: no rival is named, therefore no rival
+    exists. It is not a synonymy error and not a failure to read rule 6 — the
+    rule was read, understood, and outvoted by a separate fallacy. Hence the
+    SILENCE IS NOT CONFIRMATION paragraph, which attacks that step rather than
+    restating a rule the model already obeys.
+
+    FOUR REVISIONS ON ONE CASE, AND THE REAL FIX WAS STRUCTURAL. In the live
+    pipeline this claim never reaches the verifier: 'earliest' makes it a
+    superlative, so program.synthesize routes it to a retrieval program that
+    asks WHO ACTUALLY WAS FIRST and compares the answer to the subject. That
+    path returns the correct verdict in ~19s where the verifier took ~157s and
+    got it wrong.
+
+    The probe case therefore tests the FALLBACK, which is worth having right and
+    is not the primary path. If a fifth prompt revision is ever contemplated for
+    this failure, the honest conclusion to reach first is that prompt-level
+    instruction did not reliably stop an 8B model from treating unmentioned
+    alternatives as nonexistent, and that routing the claim to a different
+    question did.
+
+    NOTE THAT THE TWO FAILURES ARE NOT EQUALLY BAD, which is why this was worth
+    another pass rather than accepting 4/5 either way. A missed SUPPORTS is
+    unhelpful. A false SUPPORTS on a false claim is a wrong verdict delivered
+    with a citation attached, which is the failure this project exists to
+    prevent.
 
     TWO EXAMPLES, ONE PER HALF OF THE RULE. The rule permits one thing and
     forbids another, and a single example would demonstrate only whichever half
@@ -268,6 +330,51 @@ def build_verification_prompt(fact: str, evidence_chunks: list[str]) -> str:
     Building are invented for this purpose. Using a project test sentence would
     show the model the answer to a question it is about to be asked, and that
     case would then measure nothing.
+
+    A THIRD FAILURE MODE ON JAMESTOWN_NATIONALITY, FOUND AFTER ALL OF THE ABOVE
+    WAS ALREADY IN PLACE. Live trace, thinking="low":
+
+        "Since England is part of Europe, the evidence does support that
+         Jamestown was the first European (English) settlement." [rule 4's
+         synonymy permission, fired before rule 6 is mentioned at all]
+        ...
+        "the instruction mentions that... evidence about a narrower group
+         doesn't confirm the wider. But here, the claim is about the U.S., and
+         the evidence is about the Americas. Since the U.S. is part of the
+         Americas, the evidence... would include the U.S. So, the evidence
+         does support the claim." -> SUPPORTS (wrong)
+
+    This claim has TWO narrower/wider relationships, not one: nationality
+    (European/claim is wider than English/evidence — unsafe) and geography
+    (Americas/evidence is wider than United States/claim — safe, this
+    direction is fine). The model resolved the unsafe one via rule 4 before
+    rule 6 was ever consulted, then reached rule 6, checked only the safe
+    geography relationship, and let that stand in for the whole claim. Rule 6
+    as written checks "the claim's group" against "the evidence's group" as if
+    there were exactly one such pair per claim; every existing example (stone/
+    granite) only varies one axis, so nothing had ever shown the model a claim
+    that varies two at once with different verdicts on each.
+
+    THE FIX IS DELIBERATELY NOT ANOTHER WORKED EXAMPLE. A narrative example
+    shaped like "narrow-vs-wide nationality plus wide-vs-narrow geography"
+    would be a near-duplicate of this exact case with the names changed — it
+    would teach the model to recognize Jamestown-shaped claims, not to check
+    every differing term on claims shaped some other way (three axes, a time
+    frame, a quantity). The addition below is a procedural instruction with no
+    narrative content: enumerate every place the claim differs from the
+    evidence, check each independently, require all of them to pass. Whether
+    an 8B model reliably executes a procedure instead of pattern-matching a
+    story is exactly the thing verifier_probe.py exists to measure, so this is
+    unvalidated until a probe run says otherwise — see the CASES comment for
+    the current pass/fail state.
+
+    THE CASE NAMES ABOVE ARE NOW HISTORICAL. jamestown_nationality and its two
+    controls were renamed to manila_nationality / manila_macau / manila_date
+    and rewritten with different evidence, for the same reason this fix is a
+    procedure rather than a worked example: validating a prompt change against
+    the exact sentence it was designed to fix does not show it generalized.
+    The traces above are left as recorded, under the names they had when the
+    trace was taken.
     """
     chunks_block = ""
     for i, chunk in enumerate(evidence_chunks, 1):
@@ -302,6 +409,10 @@ Instructions:
    CORRECT   NOT ENOUGH INFO — nothing here says where Meeus was from.
    WRONG     SUPPORTS — supplying the architect's nationality from memory adds
              a fact the evidence does not contain.
+
+   This permission does NOT apply when the claim RANKS something — first,
+   earliest, oldest, largest, tallest. A word naming a smaller group is not a
+   synonym for a wider one there, however closely related they are. See rule 6.
 5. If the evidence chunks contradict each other on the point in question, or none of them directly addresses the claim's subject, output NOT ENOUGH INFO rather than guessing.
 6. REFUTES REQUIRES A CONTRADICTION, NOT AN ABSENCE OF CONFIRMATION. Output
    REFUTES only when a chunk states something that CANNOT BE TRUE AT THE SAME
@@ -331,6 +442,33 @@ Instructions:
              so an earlier stone building of another kind is not ruled out.
    WRONG     SUPPORTS — granite is a stone, therefore the first granite
              building is the first stone building. It does not follow.
+
+   THIS ENTAILMENT HAS A DIRECTION, AND IT IS THE OPPOSITE OF THE OBVIOUS ONE.
+   From the WIDER group to the NARROWER one it holds: had the evidence said the
+   Marlow Tower was the first STONE building, then — the tower being granite —
+   it is the first granite building too, because nothing stone predates it and
+   so nothing granite can. From NARROWER to WIDER it always fails, because the
+   wider group contains members the narrower one does not, and any of them may
+   have come first. Evidence about a smaller set can never settle a ranking over
+   a larger one.
+
+   SILENCE IS NOT CONFIRMATION. When the evidence names only the narrower group
+   and says nothing about the rest of the wider one, that silence is the REASON
+   the answer is NOT ENOUGH INFO. It is never a reason to conclude the wider
+   group holds no earlier member. An unmentioned rival is exactly the thing you
+   cannot rule out, and a chunk that fails to mention one has told you nothing
+   about whether it exists.
+
+   A CLAIM CAN DIFFER FROM THE EVIDENCE IN MORE THAN ONE PLACE AT ONCE — for
+   example its category and its scope may each be phrased more broadly or more
+   narrowly than the evidence. Each such place is its own narrower/wider
+   question and must be checked ON ITS OWN, using the direction rule above.
+   Passing the check for one place does NOT excuse the others: the claim is
+   SUPPORTS only if EVERY place where it differs from the evidence checks out
+   safe. One unsafe place is enough for NOT ENOUGH INFO, no matter how many
+   other places are fine. Do not stop checking once you find a place that is
+   safe — a claim can be broader than its evidence in one respect and narrower
+   in another, in the same sentence.
 
 Output strictly in this format with no extra text:
 LABEL: <SUPPORTS|REFUTES|NOT ENOUGH INFO>

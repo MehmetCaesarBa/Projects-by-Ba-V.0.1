@@ -20,7 +20,10 @@ MAX_ITERATIONS = 10   # safety ceiling so the loop never runs forever
 # given a prompt, so an unchanged prompt cannot produce a new answer; we vary
 # the prompt by feeding the rejection back, but if it still will not comply
 # after being shown its own failures this many times, it will not comply at all.
-MAX_CONSECUTIVE_REJECTIONS = 3
+# Lowered from 3: two unchanged rejections already show the feedback isn't
+# changing the model's output, so a third attempt was just spending an
+# iteration to confirm what the second one already showed.
+MAX_CONSECUTIVE_REJECTIONS = 2
 
 # Per-sentence iteration ceiling. A single sentence holds far fewer atomic
 # facts than a document, so this can be much tighter than MAX_ITERATIONS —
@@ -990,6 +993,60 @@ def extract_atomic_facts(text: str) -> list[dict]:
             source_is_fluent=source_defect is None,
         )
         print(f"[Extractor] Sentence {idx} yielded {len(sentence_results)} fact(s).")
+
+        # A SENTENCE THAT YIELDS NOTHING IS A FAILURE, NOT AN ABSENCE.
+        #
+        # Without this branch the sentence simply vanishes: extraction prints
+        # "yielded 0 fact(s)", moves on, and the request reports an overall
+        # verdict computed from whatever the other sentences produced. In the
+        # output there is no difference at all between
+        #
+        #     "this sentence contains no checkable claim"   — fine
+        #     "extraction broke and the claim was lost"      — the founding bug
+        #
+        # Observed on:
+        #
+        #     "His forces single-handedly defeated Napoleon's French Army and
+        #      ended the Napoleonic Wars."
+        #
+        # phi3 returned "His forces defeated..." three times, the
+        # decontextualisation gate correctly rejected the dangling 'His' each
+        # time, and the sentence was dropped in silence. That sentence carried
+        # 'single-handedly' — the only false word in the input — and the request
+        # answered `overall: SUPPORTS` from the one sentence that survived.
+        #
+        # This does not repair the extraction failure. It makes it VISIBLE,
+        # which has to come first: a bug that leaves no trace in the output
+        # cannot be measured, and a fix for it cannot be evaluated.
+        #
+        # Labelled NOT ENOUGH INFO because postprocessor.normalize_label()
+        # coerces anything outside the three FEVER labels back to it anyway;
+        # nei_kind carries the real distinction, as UNVERIFIABLE already does.
+        if not sentence_results:
+            print(
+                f"[Extractor] EXTRACTION FAILURE on sentence {idx} — no claim was "
+                f"produced. Recorded, not discarded: the sentence may have carried "
+                f"an assertion that never reached verification."
+            )
+            results.append({
+                "claim"      : sentence,
+                "label"      : "NOT ENOUGH INFO",
+                "nei_kind"   : "EXTRACTION_FAILURE",
+                "rationale"  : (
+                    "No atomic claim could be extracted from this sentence, so it "
+                    "was never verified. The verdict describes the extractor, not "
+                    "the sentence — treat this as unchecked, not as unsupported."
+                ),
+                "evidence"   : "",
+                "ner_query"  : "",
+                "source_url" : "",
+                "source_sentence": sentence,
+                "timings"    : {
+                    "retrieval_s": 0.0, "verification_s": 0.0, "extraction_s": 0.0,
+                },
+            })
+            continue
+
         results.extend(sentence_results)
 
     return results
@@ -1019,6 +1076,8 @@ def run(text: str) -> list[dict]:
             suffix = "  <- relevant evidence retrieved but inconclusive"
         elif r.get("nei_kind") == "UNVERIFIABLE":
             suffix = "  <- not check-worthy; never sent for verification"
+        elif r.get("nei_kind") == "EXTRACTION_FAILURE":
+            suffix = "  <- EXTRACTION FAILED; sentence never became a claim"
         print(f"  {i}. [{r['label']}] {r['claim']}{suffix}")
 
     return results

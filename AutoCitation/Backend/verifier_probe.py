@@ -43,78 +43,105 @@ KEEP_ALIVE = getattr(verifier, "KEEP_ALIVE", "30m")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Cases — claim + evidence copied verbatim from real runs
+# Cases
 # ─────────────────────────────────────────────────────────────────────────────
+# These originally held claim + evidence copied verbatim from real pipeline
+# runs (python_gc, amazon_disputed, jamestown_nationality/augustine/date — see
+# verifier.py's build_verification_prompt docstring, which still narrates the
+# reasoning traces recorded under those names). They have been REPLACED with
+# constructed analogs: same logical shape, different subject, evidence written
+# from scratch rather than pulled from a real run.
+#
+# WHY REPLACE CASES THAT WERE WORKING. Every rule in the prompt was iterated
+# against these five exact sentences — rule 6's SUPPORTS clause was kept
+# because it moved jamestown_nationality specifically from SUPPORTS to NOT
+# ENOUGH INFO. A prompt change validated only against the wording it was
+# designed to fix proves it matched that sentence, not that the model learned
+# the general rule. Re-running the same five sentences after every future
+# prompt edit would let that gap grow invisibly — rules accumulating that
+# happen to work on the probe's own text and nothing else, which is
+# underfitting wearing the costume of a passing test. Renaming the cases and
+# rewriting the evidence is what makes a pass mean the fix generalized rather
+# than that it was tuned against exactly this input.
+#
 # `expect` is what the EVIDENCE justifies, not what is true in the world.
 #
 # THE CONTROLS ARE NOT OPTIONAL. A prompt that fixes over-refutation by
 # answering NOT ENOUGH INFO to everything scores perfectly on the problem cases
-# and has destroyed the system. jamestown_augustine proves it can still refute;
-# jamestown_date and python_gc prove it can still support. Read all five.
+# and has destroyed the system. manila_macau proves it can still refute;
+# manila_date and git_immutable_commits prove it can still support. Read all
+# five.
 CASES: dict[str, dict] = {
-    "python_gc": {
-        "why": "THE OPEN REGRESSION. Was SUPPORTS before rule 6 gained its "
-               "SUPPORTS clause; now NOT ENOUGH INFO because the evidence does "
-               "not repeat the word 'automatic'.",
-        "claim": "Python uses automatic garbage collection for memory management.",
+    "git_immutable_commits": {
+        "why": "SAME LOGIC AS THE ORIGINAL python_gc. The claim adds a "
+               "qualifier ('immutable') that the evidence conveys in different "
+               "words ('does not change') rather than verbatim — tests whether "
+               "rule 6's SUPPORTS clause collaterally suppresses rule 4's "
+               "legitimate synonymy permission.",
+        "claim": "Git tracks a project's history using immutable, "
+                 "content-addressed commits.",
         "evidence": [
-            "Python is a high-level, general-purpose programming language that "
-            "emphasizes code readability, simplicity, and ease-of-writing with the "
-            "use of significant indentation, an extensive (\"batteries-included\") "
-            "standard library, and garbage collection. Python supports multiple "
-            "programming paradigms but with an emphasis on object-oriented "
-            "programming and dynamic typing.",
+            "In Git, every commit is identified by a SHA-1 hash generated from "
+            "its contents. Once a commit is written, its hash and its content "
+            "do not change; a later edit is recorded as a new commit rather "
+            "than a modification of an existing one.",
         ],
         "expect": "SUPPORTS",
     },
 
-    "amazon_disputed": {
-        "why": "Over-refutation. The model added 'unambiguously' to the claim, "
-               "then refuted its own addition. Evidence reports an OPEN question.",
-        "claim": "The title of the world's longest river belongs to the Amazon River.",
+    "university_age_disputed": {
+        "why": "SAME LOGIC AS THE ORIGINAL amazon_disputed. The claim is a "
+               "plain assertion; the evidence reports the same title as "
+               "actively contested between two candidates. Tests whether the "
+               "model refutes a claim for merely failing to be undisputed.",
+        "claim": "The title of the world's oldest continuously operating "
+                 "university belongs to the University of Bologna.",
         "evidence": [
-            "The Amazon River in South America is the largest river in the world by "
-            "discharge volume of water, and the second-longest or longest river "
-            "system in the world, a title which is disputed with the Nile.",
+            "The University of Bologna, founded in 1088, is often cited as the "
+            "oldest continuously operating university in the world, though the "
+            "title is disputed by proponents of the University of "
+            "Al-Qarawiyyin in Fez, Morocco, founded in 859 as a madrasa and "
+            "regarded by some as the oldest degree-granting institution.",
         ],
         "expect": "NOT ENOUGH INFO",
     },
 
-    "jamestown_nationality": {
-        "why": "Subset/superset. Evidence says ENGLISH, claim says EUROPEAN; "
-               "first-among-a-subset does not establish first-among-the-superset.",
-        "claim": "Jamestown is celebrated as the earliest European permanent "
-                 "settlement in what is now the United States.",
+    "manila_nationality": {
+        "why": "SAME LOGIC AS THE ORIGINAL jamestown_nationality. Evidence "
+               "says SPANISH, claim says EUROPEAN; first-among-a-subset does "
+               "not establish first-among-the-superset.",
+        "claim": "Manila is celebrated as the earliest permanent European "
+                 "settlement in East Asia.",
         "evidence": [
-            "The Jamestown settlement in the Colony of Virginia was the first "
-            "permanent English settlement in the Americas. It was established by the "
-            "Virginia Company of London as \"James Fort\" on May 4, 1607 O.S. "
-            "(May 14, 1607 N.S.).",
+            "Manila was the first permanent Spanish settlement in East Asia, "
+            "established in 1571 after the arrival of Spanish colonizers "
+            "under Miguel Lopez de Legazpi.",
         ],
         "expect": "NOT ENOUGH INFO",
     },
 
-    "jamestown_augustine": {
-        "why": "CONTROL — can it still refute at all?",
-        "claim": "Jamestown is celebrated as the earliest European permanent "
-                 "settlement in what is now the United States.",
+    "manila_macau": {
+        "why": "CONTROL — can it still refute at all? Same claim as "
+               "manila_nationality; different evidence names a real, earlier "
+               "rival that closes the question the first evidence left open.",
+        "claim": "Manila is celebrated as the earliest permanent European "
+                 "settlement in East Asia.",
         "evidence": [
-            "Native Americans lived in the territory of North America prior to "
-            "European colonization. The Spanish were the first Europeans to establish "
-            "a permanent settlement in what became the United States, at Saint "
-            "Augustine, Florida (1565).",
+            "Portuguese traders had already established a permanent "
+            "settlement at Macau, on the southern coast of China, by 1557 — "
+            "more than a decade before the Spanish founded Manila.",
         ],
         "expect": "REFUTES",
     },
 
-    "jamestown_date": {
+    "manila_date": {
         "why": "CONTROL — a narrower statement that DOES entail the broader "
                "claim. A specific date establishes the month.",
-        "claim": "The English settlement of Jamestown was founded in May 1607.",
+        "claim": "The Spanish settlement of Manila was founded in June 1571.",
         "evidence": [
-            "Historic Jamestowne is established in the original James Fort and "
-            "Jamestown Colony, the first successful English settlement on the "
-            "mainland of North America, founded on May 14, 1607.",
+            "Manila was formally founded as a Spanish city by Miguel Lopez de "
+            "Legazpi on June 24, 1571, and became the capital of the Spanish "
+            "East Indies.",
         ],
         "expect": "SUPPORTS",
     },
@@ -250,9 +277,9 @@ def run_case(name: str, case: dict, args) -> bool:
         # Content words only. 'explicitly' was on this list and fired on every
         # careful rationale — it describes how the model read the evidence, not
         # what it read, so it carried no signal and drowned the ones that do.
-        added = [w for w in ("unambiguously", "universally", "automatic",
-                             "english", "european", "spanish", "undisputed",
-                             "definitively", "certain")
+        added = [w for w in ("unambiguously", "universally", "undisputed",
+                             "definitively", "certain", "immutable",
+                             "european", "spanish", "portuguese", "moroccan")
                  if w in said and w not in claim_words]
         if added:
             print(f"  NOTE      rationale leans on words not in the claim: {added}")

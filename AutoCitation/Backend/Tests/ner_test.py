@@ -340,6 +340,48 @@ def test_explicit_comparison_needs_no_predicate_query_to_work():
     ) is None
 
 
+def test_first_inside_a_proper_name_is_not_a_superlative():
+    """
+    "The First Transcontinental Railroad" is a NAME. The sentence ranks nothing.
+
+    Treating its 'First' as a superlative built the predicate query
+    '10 1869 Promontory Summit Utah' — a date and a place, ranking nothing —
+    asked which entity held that distinction, got 'Promontory Summit', and
+    produced a REFUTES on a true claim that only a corroboration check caught.
+    """
+    assert ner.build_predicate_query(
+        "The First Transcontinental Railroad in the United States was officially "
+        "completed on May 10, 1869, at Promontory Summit, Utah."
+    ) is None
+
+
+def test_predicate_query_requires_a_category_noun():
+    """
+    A superlative ranks members of a CLASS, so the query must name the class.
+    A query of dates and place names is not asking the question.
+    """
+    q = ner.build_predicate_query(
+        "Jamestown is the earliest European permanent settlement in the United States."
+    )
+    assert q is not None and "settlement" in q.lower(), q
+
+
+def test_overlong_subject_keeps_the_whole_name():
+    """
+    The fallback returned the head token alone — 'Railroad' — which names
+    nothing in particular and retrieves rail transport in general. The head is
+    the LAST word of a multi-word name; taking it by itself discards the part
+    that identifies the entity.
+    """
+    subject = ner.extract_subject(
+        "The First Transcontinental Railroad in the United States was officially "
+        "completed on May 10, 1869."
+    )
+    assert subject is not None
+    assert subject != "Railroad", subject
+    assert "Transcontinental" in subject, subject
+
+
 def test_bare_superlative_is_rejected():
     """
     'the tallest' alone names no category and would retrieve a disambiguation

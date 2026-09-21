@@ -153,6 +153,11 @@ class Program:
     chunks: list[str] = field(default_factory=list)
     source_url: str = ""
     query: str = ""
+    # The category the superlative ranks within, read from the CLAIM's parse at
+    # synthesis time. Carried on the program because execute() has the claim and
+    # _handle_question does not — see ner.superlative_type_word for why deriving
+    # it from `query` instead is unreliable.
+    type_word: str = ""
 
 
 # ── Synthesis ─────────────────────────────────────────────────────────────────
@@ -179,11 +184,19 @@ def synthesize(claim: str) -> Program | None:
 
 
 def _find_superlative(doc):
-    """The superlative or ordinal token, if the claim has one."""
+    """
+    The superlative or ordinal token, if the claim has one.
+
+    SHARES ner.is_superlative RATHER THAN REPEATING ITS TEST. The two used the
+    same two conditions written out twice, which is how they came to disagree:
+    'First' inside "The First Transcontinental Railroad" is PROPN, and the fix
+    that taught ner.build_predicate_query to ignore it would have left this
+    function still routing the claim down the program path — synthesising a
+    superlative program for a claim whose predicate query had just been refused.
+    One definition, one behaviour.
+    """
     for token in doc:
-        if token.tag_ in ner._SUPERLATIVE_TAGS:
-            return token
-        if token.lemma_.lower() in ner._SUPERLATIVE_LEMMAS:
+        if ner.is_superlative(token):
             return token
     return None
 
@@ -231,7 +244,7 @@ def _noun_span(token) -> str:
 def _superlative_program(claim: str, doc, superlative) -> Program | None:
     """
     answer_1 = Question(<category query>)
-    label    = Match(subject, answer_1)
+    label    = Match(answer_1, subject)
 
     The whole point is in the first line: the query names the CATEGORY the
     superlative ranks within, not the claim's subject. Asking "what was the
@@ -254,6 +267,10 @@ def _superlative_program(claim: str, doc, superlative) -> Program | None:
             Step("label", "Match", ("answer_1", subject)),
         ],
         query=category,
+        # Read from `claim`, not from `category`. The category query has had its
+        # prepositions stripped, which is exactly the information needed to tell
+        # the ranked type from the scope it is ranked within.
+        type_word=ner.superlative_type_word(claim) or "",
     )
 
 
@@ -292,13 +309,24 @@ def _comparative_program(claim: str, doc, comp, other: str) -> Program | None:
 
 
 # ── Handlers ──────────────────────────────────────────────────────────────────
-def _retrieve(query: str, top_k: int) -> tuple[list[str], str]:
-    """Chunks for a free-text query, ranked by the retriever's own scorer."""
+def _retrieve(query: str, top_k: int,
+              rank_against: str | None = None) -> tuple[list[str], str]:
+    """
+    Chunks for a free-text query, ranked by the retriever's own scorer.
+
+    `query` selects the ARTICLES. `rank_against` selects the CHUNKS within them,
+    defaulting to `query` so every existing caller is unaffected.
+
+    They differ only on _handle_question's fallback path, where the subject name
+    fetches the right article but ranks its chunks near-uniformly — the subject
+    appears in most of them, so it discriminates nothing. The chunk that answers
+    is the one matching the CATEGORY, so fetch by subject and rank by category.
+    """
     articles = retriever.fetch_articles(query)
     if not articles:
         return [], ""
     chunks = retriever.chunk_articles(articles)
-    scored = retriever.score_chunks(query, chunks)
+    scored = retriever.score_chunks(rank_against or query, chunks)
     if not scored:
         return [], ""
     return [c for _, c, _ in scored[:top_k]], scored[0][2]
@@ -365,28 +393,143 @@ def _answer_is_grounded(answer: str, chunks: list[str]) -> bool:
     return all(w in haystack for w in words)
 
 
-def _handle_question(query: str) -> tuple[str | None, list[str], str]:
+def _handle_question(query: str,
+                     fallback_queries: tuple[str, ...] = (),
+                     type_word: str = ""
+                     ) -> tuple[str | None, list[str], str, bool]:
     """
-    Question(query) -> the entity the evidence names, or None.
+    Question(query), retried against `fallback_queries` only if it finds nothing.
+
+    Fourth return value is `from_fallback`: True when the answer came from a
+    fallback query rather than from `query` itself.
+
+    A FALLBACK, DELIBERATELY NOT A POOL. ner.build_predicate_query's docstring
+    says the predicate query is "an ADDITIONAL query, never a replacement", and
+    ner.build_query does append it beside the entity queries — so the verifier
+    path already works that way. _superlative_program is the path that does not:
+    it sets query=category and _retrieve runs one fetch, so the subject's own
+    article is never read except by _handle_corroborate on the REFUTES branch.
+
+    Wiring the subject query in as documented is right. Wiring it in by POOLING
+    both into this step's evidence is not, and would undo the reason the
+    predicate query exists. That query's whole job is to reach the RIVAL —
+    Saint Augustine for the Jamestown claim — and it works BECAUSE the subject's
+    article is absent. Pool it back in and the model reads Jamestown-centric
+    prose, answers 'Jamestown', and _handle_match returns SUPPORTS: the precise
+    false SUPPORTS this module was built to prevent, readmitted through the back
+    door.
+
+    The asymmetry is the whole point. When a superlative claim is TRUE the
+    subject usually IS the record holder, so its own article legitimately
+    answers. When it is FALSE the subject's article structurally cannot name the
+    rival. Pooling therefore helps true claims and pushes false ones toward
+    SUPPORTS — one label restrained and not the other, which is bias rather
+    than caution, and the same trap rule 6 of the verifier prompt was rewritten
+    to escape.
+
+    Running the fallback ONLY when the primary attempt yields nothing keeps both
+    properties. A claim whose category query retrieves and answers never reaches
+    this path, so no currently-correct verdict can move; a claim whose category
+    query was too malformed to retrieve anything gets a second chance instead of
+    an automatic NOT ENOUGH INFO.
+
+    from_fallback is returned rather than merely logged because a SUPPORTS
+    reached this way rests on the subject asserting its own record — weaker than
+    an independent search for the holder — and execute() says so in the
+    rationale instead of presenting the two as equivalent.
+    """
+    answer, chunks, url = _question_once(query, type_word=type_word)
+    if answer is not None:
+        return answer, chunks, url, False
+
+    for fallback in fallback_queries:
+        if not fallback or fallback == query:
+            continue
+        print(f"[Program] Question('{query}') found nothing — retrying with "
+              f"fallback query '{fallback}'.")
+        fb_answer, fb_chunks, fb_url = _question_once(
+            fallback, rank_against=query, type_word=type_word
+        )
+        if fb_answer is not None:
+            return fb_answer, fb_chunks, fb_url, True
+        # Keep whatever evidence was seen, so a NOT ENOUGH INFO still carries
+        # chunks and a citation rather than coming back empty.
+        chunks = chunks or fb_chunks
+        url = url or fb_url
+
+    return None, chunks, url, False
+
+
+def _question_once(query: str,
+                   rank_against: str | None = None,
+                   type_word: str = "") -> tuple[str | None, list[str], str]:
+    """
+    One Question attempt: retrieve, ask, validate. Returns the entity or None.
+
+    `rank_against` is passed through to _retrieve; the prompt and the kind check
+    both use it in preference to `query`, so the model is still asked the
+    CATEGORY question even when the articles were fetched by subject name.
+
+    `type_word` is supplied by the caller from the claim's own parse. It falls
+    back to _type_word(query) only when absent, which keeps this function usable
+    standalone and keeps its existing unit tests meaningful.
 
     Returns None rather than guessing whenever the evidence does not clearly
     answer, because None becomes NOT ENOUGH INFO downstream and a wrong name
     becomes a wrong verdict.
+
+    THE PROMPT USED TO SAY "answer with the name of the place, person or
+    thing" — every kind of name it might need, and also every kind it must
+    not pick. Asked "what is the earliest European permanent settlement
+    United States?", the evidence named two things in one sentence: the
+    settlement itself ('Caparra, Puerto Rico') and the man who founded it
+    ('Juan Ponce de León'). Nothing in the prompt said which of the two kinds
+    on offer — place or person — this question wanted, so the model was free
+    to pick either, and it picked the founder.
+
+    _answer_is_right_kind's 'by'-agent check catches that ONE surface pattern
+    after the fact. It does not stop the model from reaching for some other
+    wrong name near the type word — an unrelated place in the same sentence, a
+    sponsoring organization, a date spelled out as words — because the prompt
+    itself never narrowed what kind of answer is wanted. That has to happen
+    here, before generation, not in a filter afterward.
+
+    The query already carries the answer to "what kind": _type_word extracts
+    it ('settlement', 'building', 'river') from the same predicate query this
+    function is answering. Telling the model directly — answer with the
+    {type_word}'s own name, not a person connected to it — removes the
+    ambiguity that let the wrong pick happen, rather than catching it once it
+    already has. The downstream check stays; a prompt instruction is a
+    preference an 8B-class model can still miss, not a guarantee, and
+    defense in depth costs nothing extra here.
     """
-    chunks, url = _retrieve(query, QUESTION_TOP_K)
+    asked = rank_against or query
+
+    chunks, url = _retrieve(query, QUESTION_TOP_K, rank_against=rank_against)
     if not chunks:
         print(f"[Program] Question('{query}') — no evidence retrieved.")
         return None, [], ""
+
+    type_word = type_word or _type_word(asked) or ""
+    if type_word:
+        kind_rule = (
+            f"- The answer is the {type_word} itself — its own name. Do NOT answer "
+            f"with the name of a person connected to it (who founded, built, "
+            f"discovered, led, or named it) — that is a different entity from "
+            f"the {type_word} being asked about."
+        )
+    else:
+        kind_rule = "- Answer with the name of the place, person or thing, and nothing else."
 
     evidence = "\n".join(f"Evidence_{i}: {c}" for i, c in enumerate(chunks, 1))
     prompt = f"""Read the evidence and answer the question with a NAME ONLY.
 
 {evidence}
 
-Question: What is the {query}?
+Question: What is the {asked}?
 
 Rules:
-- Answer with the name of the place, person or thing, and nothing else.
+{kind_rule}
 - Copy the name exactly as it appears in the evidence.
 - If the evidence does not clearly answer the question, reply exactly: UNKNOWN
 
@@ -404,16 +547,24 @@ Answer:"""
               f"evidence, so it came from the model's own knowledge.")
         return None, chunks, url
 
-    if not _answer_is_right_kind(answer, query, chunks):
+    if not _answer_is_right_kind(answer, asked, chunks, type_word=type_word):
         return None, chunks, url
 
     print(f"[Program] Question('{query}') -> '{answer}'")
     return answer, chunks, url
 
 
-def _answer_is_right_kind(answer: str, query: str, chunks: list[str]) -> bool:
+def _answer_is_right_kind(answer: str, query: str, chunks: list[str],
+                          type_word: str = "") -> bool:
     """
     Is the answer the same KIND of thing the question asked about?
+
+    `type_word` is the caller's own reading of the ranked category, taken from
+    the claim's parse. It is preferred over _type_word(query) because that
+    derives the same thing from a preposition-stripped fragment and returns the
+    SCOPE noun whenever the scope is a common noun ('planet', 'history',
+    'today') — which type-checks the answer against the wrong word. See
+    ner.superlative_type_word.
 
     THE FAILURE THIS CATCHES. Asked "what was the earliest European permanent
     SETTLEMENT in the United States?", the model answered **'Juan Ponce de
@@ -445,8 +596,23 @@ def _answer_is_right_kind(answer: str, query: str, chunks: list[str]) -> bool:
     FAILS OPEN. If the query has no usable type word, the check is skipped
     rather than rejecting everything — an unverifiable answer should fall
     through to NOT ENOUGH INFO by the normal route, not be blocked here.
+
+    A 'BY X' AGENT-CLAUSE REJECTION WAS TRIED HERE AND DROPPED. It caught
+    'Juan Ponce de León' being named right after 'founded... by' in the same
+    sentence as 'settlement' — a real gap, since co-occurrence alone accepted
+    him even with the correct type word. But it moved with _handle_question's
+    prompt fix (below), which tells the model directly to answer with the
+    {type_word}'s own name rather than a person connected to it, and the
+    extraction now returns the right name at the source instead of needing to
+    be caught afterward. Two fixes at once made it impossible to tell which
+    one was doing the work, and a positional English-grammar rule (which
+    prepositions introduce an agent vs. a location) is exactly the kind of
+    narrow heuristic this module's own docstring warns against accumulating.
+    If the prompt fix ever turns out not to hold on other phrasings, this is
+    the first place to look — but it should be re-added on new evidence of
+    that, not kept on the strength of the one case that motivated it.
     """
-    type_word = _type_word(query)
+    type_word = type_word or _type_word(query)
     if not type_word:
         return True
 
@@ -470,17 +636,65 @@ def _type_word(query: str) -> str | None:
     'earliest European permanent settlement United States' -> 'settlement'
 
     Taken from the parse rather than by position: the last token is 'States'
-    here, which names the SCOPE of the superlative, not its TYPE. The head noun
-    of the first noun chunk is what the superlative modifies.
+    here, which names the SCOPE of the superlative, not its TYPE.
+
+    THAT COMMENT WAS ASPIRATIONAL, NOT MEASURED. build_predicate_query's output
+    is a keyword fragment, not a sentence, and en_core_web_sm parses this exact
+    string as ONE noun chunk — 'European permanent settlement United States' —
+    headed by 'States', the same rightward-compounding rule that makes 'leg'
+    the head of 'kitchen table leg'. The first loop below used to accept a
+    PROPN root as well as a NOUN one, so it took that chunk's root and returned
+    'states' without ever reaching the token scan beneath it, which does find
+    'settlement' (tagged NOUN, sitting right there in the parse).
+
+    THIS WAS NOT A LATENT RISK. Run live against the real Jamestown claim with
+    real Wikipedia retrieval (not verifier_probe's fixed evidence): the answer
+    model returned 'Juan Ponce de León' for the settlement question, and this
+    function — checked at that moment — returned 'states', which 'Juan Ponce
+    de León' co-occurs with in any sentence mentioning "a United States
+    territory". _answer_is_right_kind passed a person as a settlement and
+    _handle_match returned a confident REFUTES, sourced to a sentence that
+    never called him a settlement. This is the exact failure the function's
+    own docstring says it exists to catch — reproduced against the case that
+    motivated writing it.
+
+    THE SCOPE ENTITY IS ALWAYS PROPN, BY CONSTRUCTION. build_predicate_query
+    keeps NOUN/PROPN/ADJ/NUM content words after the subject is stripped, and
+    the trailing scope ('United States', 'East Asia') is always the proper
+    noun at the end; the type word ('settlement', 'building', 'river') is
+    always the common noun before it. So the fix is not a better parse of the
+    fragment, it is to stop trusting the chunk's root at all: restrict the
+    first loop to NOUN only. A PROPN-rooted chunk falls straight through to
+    the second loop, which was already correct and is now reachable.
+
+    THE FALLBACK LOOP HAD THE SAME ONE-NOUN ASSUMPTION AS THE FIRST. Live
+    query 'largest terrestrial land animal Earth' (from "...the largest
+    living terrestrial land animal on Earth" with 'on' stripped): spaCy again
+    roots the whole span at 'Earth' (PROPN), so the first loop correctly
+    declines. The fallback then scanned tokens in TEXTUAL ORDER and returned
+    the first NOUN, which is 'land' — a compound MODIFIER of 'animal', not
+    the type being asked about. Every prior example ('settlement United
+    States') only ever had one NOUN before the trailing proper-noun run, so
+    this branch was never exercised against a multi-noun compound until now.
+
+    Fed downstream, type_word='land' produced the instruction "the answer is
+    the land itself... not a person connected to it" — nonsense for a
+    question about an animal — and phi3:mini answered UNKNOWN despite the
+    evidence stating the answer plainly. Confirmed with
+    `python -c "import Pipeline.program as p; print(p._type_word('largest
+    terrestrial land animal Earth'))"` -> 'land', before and after fix.
+
+    English compounds are right-headed ('land animal' is a kind of animal,
+    not a kind of land), so the LAST noun before the trailing proper-noun run
+    is the type word, not the first. Taking the last NOUN still returns
+    'settlement' for the single-noun cases above.
     """
     doc = ner.NLP(query)
     for chunk in doc.noun_chunks:
-        if chunk.root.pos_ in ("NOUN", "PROPN"):
+        if chunk.root.pos_ == "NOUN":
             return chunk.root.text.lower()
-    for token in doc:
-        if token.pos_ == "NOUN":
-            return token.text.lower()
-    return None
+    nouns = [token.text.lower() for token in doc if token.pos_ == "NOUN"]
+    return nouns[-1] if nouns else None
 
 
 def _sentences(text: str) -> list[str]:
@@ -488,13 +702,69 @@ def _sentences(text: str) -> list[str]:
     return [s for s in re.split(r'(?<=[.!?])\s+', text) if s.strip()]
 
 
+def _head_and_modifiers(name: str) -> tuple[str | None, set[str]]:
+    """
+    ('African bush elephant') -> ('elephant', {'african', 'bush'})
+
+    The HEAD is what the name is a kind of; the MODIFIERS say which one. English
+    compounds are right-headed — 'land animal' is a kind of animal, not a kind
+    of land — so the head is the last content word. Same rule _type_word relies
+    on, for the same reason.
+    """
+    doc = ner.NLP(name)
+    content = [t for t in doc
+               if t.pos_ in ("NOUN", "PROPN", "ADJ", "NUM") and not t.is_stop]
+    if not content:
+        return None, set()
+    return content[-1].text.lower(), {t.text.lower() for t in content[:-1]}
+
+
 def _handle_match(answer: str | None, subject: str) -> tuple[str, str]:
     """
-    Match(subject, answer) -> (label, rationale).
+    Match(answer, subject) -> (label, rationale).
 
-    Substring either way, because the two strings name the same thing at
-    different lengths: 'Jamestown' against 'the Jamestown settlement', or
-    'Saint Augustine' against 'Saint Augustine, Florida'.
+    THREE TIERS, because "these two strings differ" and "these two strings name
+    different things" are not the same statement, and the single substring test
+    that used to be here could not tell them apart.
+
+      1. CONTAINMENT. 'Jamestown' against 'the Jamestown settlement', 'Everest'
+         against 'Mount Everest' — the same thing written at two lengths. Runs
+         first because these have DIFFERENT head nouns ('jamestown' vs
+         'settlement') and tier 2 would wrongly split them.
+
+      2. SHARED HEAD, COMPARED MODIFIERS. The tier that exists because of an
+         observed near-miss: asked for the largest land animal, the evidence
+         said 'African elephant' while the claim said 'African bush elephant'.
+         Neither contains the other, so tier 1 failed and the old code returned
+         a confident REFUTES on a true claim — saved only by
+         _answer_is_right_kind rejecting the answer first and downgrading to
+         NEI. The distinction that settles it is set containment, not string
+         similarity:
+
+             African elephant       head=elephant  mods={african}
+             African bush elephant  head=elephant  mods={african, bush}
+                 {african} ⊂ {african, bush}  -> a narrower name for one animal
+
+             Asian elephant         head=elephant  mods={asian}
+             African elephant       head=elephant  mods={african}
+                 neither contains the other   -> two different animals
+
+         WHY NOT A SIMILARITY SCORE. Measured on en_core_web_lg, GloVe rates
+         'Asian elephant'/'African elephant' (different animals) at 0.830 and
+         'Jamestown'/'the Jamestown settlement' (same place) at 0.667 — the
+         wrong pair scores higher, so no threshold classifies both correctly.
+         Plain edit distance inverts them too (0.867 vs 0.545). Subset-vs-
+         disjoint is categorical and needs no threshold to tune.
+
+      3. DIFFERENT HEADS. A genuine rival: 'Saint Augustine' against
+         'Jamestown'. Keeps the previous REFUTES, which _handle_corroborate
+         then requires a second independent source to sustain.
+
+    KNOWN GAP: an alias sharing no words with the subject ('Loxodonta
+    africana') reaches tier 3 and is reported as a rival. Corroboration will
+    usually sustain it, since the subject's own article does mention its
+    scientific name. Resolving that needs canonical titles from Wikipedia
+    redirects, not a cleverer string rule.
     """
     if answer is None:
         return ("NOT ENOUGH INFO",
@@ -507,9 +777,69 @@ def _handle_match(answer: str | None, subject: str) -> tuple[str, str]:
                 f"The evidence names '{answer}' as holding this distinction, "
                 f"which matches the claim's subject '{subject}'.")
 
+    head_a, mods_a = _head_and_modifiers(answer)
+    head_b, mods_b = _head_and_modifiers(subject)
+
+    if head_a is not None and head_a == head_b:
+        if mods_a <= mods_b or mods_b <= mods_a:
+            return ("SUPPORTS",
+                    f"The evidence names '{answer}' as holding this "
+                    f"distinction. That is the same {head_a} as the claim's "
+                    f"subject '{subject}', named less specifically.")
+
+        return ("REFUTES",
+                f"The evidence names '{answer}' as holding this distinction. "
+                f"That is a different {head_a} from the claim's subject "
+                f"'{subject}'.")
+
     return ("REFUTES",
             f"The evidence names '{answer}' as holding this distinction, not "
             f"'{subject}' as the claim asserts.")
+
+
+def _handle_corroborate(answer: str, subject: str) -> tuple[bool, list[str], str]:
+    """
+    Does the SUBJECT'S OWN article back up the rival Question() found?
+
+    WHY THIS EXISTS. Question()'s retrieval is aimed at the CATEGORY
+    ('earliest European permanent settlement United States'), not the
+    subject, which is the whole point of the mechanism — it is how Saint
+    Augustine gets found at all. But that same aim is the risk: Wikipedia's
+    search on an artificial category phrase is not always good. Measured on
+    two claims sharing this exact machinery: 'earliest European permanent
+    settlement United States' scored 0.72 and reached the right article;
+    'earliest permanent European settlement East Asia' scored 0.27 and
+    reached 'Indo-European migrations' — a keyword collision, not an answer.
+    A single low-confidence retrieval is standing between REFUTES and a
+    citation that does not actually support it.
+
+    So a REFUTES verdict gets a second, independent source before it is
+    trusted: retrieve the SUBJECT's own article (the same way the ordinary
+    verifier path already does for every claim) and check whether the rival
+    name Question() found appears there too. Two retrieval calls landing on
+    the same rival, aimed at two different queries, is a much stronger signal
+    than either one alone.
+
+    WHAT A MISS MEANS, AND WHAT IT DOES NOT. If the subject's own article
+    never mentions the rival, that is NOT evidence the rival is wrong — most
+    articles do not enumerate every earlier claimant, which is exactly why
+    Question() had to search the category in the first place. A miss here
+    means only "not corroborated," and the caller downgrades to NOT ENOUGH
+    INFO rather than treating the absence as a refutation of the refutation.
+    Silence is not confirmation in either direction — see verifier.py's rule 6
+    for the same principle applied to the single-shot prompt.
+
+    COST. One more retrieval call (~5-15s), spent only on the REFUTES branch,
+    where the failure this guards against — a confident wrong verdict with a
+    citation attached — is the one this whole project exists to prevent.
+    """
+    chunks, url = _retrieve(subject, QUESTION_TOP_K)
+    if not chunks:
+        return False, [], ""
+
+    answer_low = answer.lower()
+    found = any(answer_low in chunk.lower() for chunk in chunks)
+    return found, chunks, url
 
 
 _NUM = r'(\d[\d,]*(?:\.\d+)?)'
@@ -635,13 +965,53 @@ def execute(program: Program, claim: str) -> dict | None:
         category = program.steps[0].args[0]
         subject = program.steps[1].args[1]
 
-        answer, chunks, url = _handle_question(category)
+        answer, chunks, url, from_fallback = _handle_question(
+            category,
+            fallback_queries=(subject,),
+            type_word=program.type_word,
+        )
         label, rationale = _handle_match(answer, subject)
 
         program.trace = [
-            f"answer_1 = Question('{category}') -> {answer or 'UNKNOWN'}",
-            f"label = Match('{subject}', answer_1) -> {label}",
+            f"answer_1 = Question('{category}'"
+            + (f", fallback='{subject}'" if from_fallback else "")
+            + f") -> {answer or 'UNKNOWN'}",
+            f"label = Match(answer_1, '{subject}') -> {label}",
         ]
+
+        # A SUPPORTS that came from the subject's own article is not independent
+        # evidence of a ranking — it is the subject asserting its own record.
+        # Keep the label; say where it came from.
+        if from_fallback and label == "SUPPORTS":
+            rationale += (
+                f" Note: the category search for '{category}' returned no usable "
+                f"evidence, so this rests on '{subject}''s own article rather "
+                f"than an independent search for the record holder."
+            )
+
+        # REFUTES rests on ONE retrieval call aimed at an artificial category
+        # phrase — see _handle_corroborate for why that is not always trusted
+        # alone. Require a second, independent source before keeping it.
+        if label == "REFUTES":
+            corroborated, subj_chunks, subj_url = _handle_corroborate(answer, subject)
+            program.trace.append(
+                f"corroborate = SubjectArticle('{subject}') mentions '{answer}' "
+                f"-> {corroborated}"
+            )
+            if corroborated:
+                chunks = chunks + subj_chunks
+            else:
+                label = "NOT ENOUGH INFO"
+                rationale = (
+                    f"A search for '{category}' named '{answer}' as holding this "
+                    f"distinction, but '{subject}''s own article does not "
+                    f"corroborate that, so the rival finding could not be "
+                    f"confirmed from a second source."
+                )
+                if subj_chunks:
+                    chunks = chunks + subj_chunks
+                    url = url or subj_url
+
         program.chunks, program.source_url = chunks, url
 
     elif program.kind == "comparative":

@@ -43,6 +43,35 @@ ENTITY_PRIORITY = {
     #     every landmark query fell through to keyword fallback.
     "FAC"    : 5,
 
+    # 5c. LAW: Named documents made into law or policy — treaties, acts,
+    #     amendments, doctrines, plans (e.g., "the Marshall Plan", "the Treaty
+    #     of Versailles", "the First Amendment"). THE SAME BUG AS FAC ABOVE,
+    #     one label later.
+    #
+    #     spaCy tagged it correctly the whole time; extract_entities dropped it,
+    #     because the filter is `ent.label_ in ENTITY_PRIORITY` and LAW had no
+    #     key. A live run:
+    #
+    #         claim    "This financial rescue program was formally designated
+    #                   as the Marshall Plan."
+    #         spaCy    [('the Marshall Plan', 'LAW')]
+    #         filtered []
+    #         queries  ['financial rescue program', 'program']
+    #         article  Troubled Asset Relief Program        <- 2008, not 1948
+    #         verdict  NOT ENOUGH INFO
+    #
+    #     The one term that identifies the topic was sitting in the claim,
+    #     recognised by the tagger, and thrown away — so the query fell through
+    #     to the grammatical subject, 'financial rescue program' matched a
+    #     bank-bailout article from sixty years later, and the verifier
+    #     correctly reported that this evidence says nothing about the claim.
+    #     A retrieval failure wearing a verdict's clothes.
+    #
+    #     Priority 5, alongside EVENT and FAC: a named document is as specific
+    #     an anchor as a named building. Deliberately above GPE — for this
+    #     claim 'the Marshall Plan' is worth more than any country in it.
+    "LAW"    : 5,
+
     # 6. PERSON: Individual historical figures, authors, or developers.
     #    Highest priority because unique proper names are the strongest search anchors in knowledge bases.
     "PERSON" : 6
@@ -567,9 +596,32 @@ def _subject_span(head) -> str:
     # was recovered — the entity path still has NER to fall back on.
     if end - start + 1 > _MAX_SUBJECT_TOKENS:
         if head.pos_ == "PROPN":
+            # THE WHOLE NAME, NOT THE LAST WORD OF IT.
+            #
+            # This returned head.text alone, which on
+            #
+            #     "The First Transcontinental Railroad in the United States..."
+            #
+            # gave the subject 'Railroad' — a word that names nothing in
+            # particular and retrieves an article about rail transport in
+            # general. The head is the last token of a multi-word name, and
+            # taking it by itself discards the part that identifies the entity.
+            #
+            # Walking outward over contiguous PROPN tokens recovers
+            # 'First Transcontinental Railroad'. Contiguity matters: it stops at
+            # the first non-PROPN, so 'in the United States' stays out and the
+            # span cannot creep back over the cap it was invoked to escape.
+            span_start = span_end = head.i
+            while span_start - 1 >= 0 and doc[span_start - 1].pos_ == "PROPN":
+                span_start -= 1
+            while span_end + 1 < len(doc) and doc[span_end + 1].pos_ == "PROPN":
+                span_end += 1
+
+            name = doc[span_start: span_end + 1].text
             print(f"[NER] Subject span exceeds {_MAX_SUBJECT_TOKENS} tokens — "
-                  f"falling back to the proper noun '{head.text}'.")
-            return head.text
+                  f"falling back to the proper noun '{name}'.")
+            return name
+
         print(f"[NER] Subject phrase exceeds {_MAX_SUBJECT_TOKENS} tokens and heads "
               f"on the common noun '{head.text}' — no subject promoted.")
         return ""
@@ -658,6 +710,113 @@ _FRAMING_LEMMAS = {
 _MAX_PREDICATE_TOKENS = 8
 
 
+def is_superlative(token) -> bool:
+    """
+    Does this token RANK something, or is it just part of a name?
+
+    A CAPITALISED WORD INSIDE A NAME IS NOT DOING THE GRAMMATICAL WORK ITS LEMMA
+    SUGGESTS. 'first' is in _SUPERLATIVE_LEMMAS because "the first settlement"
+    ranks. But observed:
+
+        "The First Transcontinental Railroad in the United States was officially
+         completed on May 10, 1869, at Promontory Summit, Utah."
+
+    'First' there is a component of a proper name — the railroad is CALLED that
+    — and the sentence ranks nothing at all. Treating it as a superlative sent
+    the whole claim down the program path, built the predicate query
+    '10 1869 Promontory Summit Utah', and asked a model which entity held that
+    distinction. It answered 'Promontory Summit', and only a corroboration check
+    stopped a confident REFUTES on a true claim.
+
+    spaCy already distinguishes the two: inside a name the token is tagged
+    PROPN, while a genuine superlative adjective is JJS (or ADJ for the lexicon
+    entries). So the test is one condition, and it costs nothing — the parse
+    exists either way.
+
+    NNP is excluded alongside PROPN because the fine-grained tag and the coarse
+    POS disagree often enough on title-case tokens that checking one and not the
+    other leaves a gap.
+    """
+    if token.pos_ == "PROPN" or token.tag_ == "NNP":
+        return False
+    return token.tag_ in _SUPERLATIVE_TAGS or token.lemma_.lower() in _SUPERLATIVE_LEMMAS
+
+
+def superlative_type_word(fact: str) -> str | None:
+    """
+    The noun a superlative claim ranks WITHIN — 'settlement', 'animal', 'zone'.
+
+    Returns None when the claim carries no superlative, or when no noun governs
+    the one it has.
+
+    READS THE CLAIM, NOT THE QUERY. program._type_word answers the same question
+    from build_predicate_query's output, and its docstring records three separate
+    failures caused by doing so: that output is "a keyword fragment, not a
+    sentence", so en_core_web_sm re-parses it by the rightward-compounding rule
+    and roots the whole span on its last word. Each fix narrowed which last word
+    got taken — chunk root, then first NOUN, then last NOUN — and every version
+    was a better guess at a structure the fragment no longer contains.
+
+    The fragment lost that structure because the prepositions were stripped.
+    "the largest living terrestrial animal ON EARTH TODAY" becomes 'largest
+    living terrestrial animal Earth today', where nothing distinguishes the
+    category from the scope; in the original sentence the scope sits under a
+    preposition and the category does not.
+
+    THE LAST-NOUN RULE HOLDS ONLY WHILE THE SCOPE IS A PROPER NOUN. _type_word's
+    own comment says so: "THE SCOPE ENTITY IS ALWAYS PROPN, BY CONSTRUCTION ...
+    the trailing scope ('United States', 'East Asia') is always the proper noun
+    at the end". True for those examples, false in general — 'on the planet',
+    'in history', 'on Earth today' all end in a COMMON noun, so the last NOUN is
+    the scope and the rule returns it. Measured:
+
+        'expansive subtropical arid zone planet'        -> 'planet'   (want 'zone')
+        'gigantic creature history'                     -> 'history'  (want 'creature')
+        'largest living terrestrial animal Earth today' -> 'today'    (want 'animal')
+        'largest animal'                                -> 'animal'   correct
+        'earliest European permanent settlement ...'     -> 'settlement' correct
+
+    Fed downstream that produces the instruction "The answer is the today
+    itself — its own name" for a question about an animal, and
+    _answer_is_right_kind then type-checks the answer against 'today'.
+
+    SO ASK THE SENTENCE INSTEAD. A superlative modifies the thing it ranks, so
+    walking up the dependency tree from the superlative token to the nearest NOUN
+    ancestor names the category directly. That walk crosses the adjective in
+    'most expansive zone' (most -advmod-> expansive -amod-> zone) and stops at
+    the first noun, and it never enters a prepositional phrase because the scope
+    is a sibling of the category, not its head.
+
+    Measured on the real parse, 5/5 including the case that motivated
+    _type_word:
+
+        "...the most expansive subtropical arid zone on the planet."   -> 'zone'
+        "...the most gigantic creature known to have existed..."       -> 'creature'
+        "...the largest living terrestrial animal on Earth today."     -> 'animal'
+        "...the earliest European permanent settlement in the US."     -> 'settlement'
+        "...the largest animal known to have lived."                   -> 'animal'
+
+    Only the FIRST superlative is consulted. A claim with two ("the first and
+    largest...") ranks one category, and both markers modify the same noun.
+    """
+    doc = NLP(fact)
+
+    superlatives = [t for t in doc if is_superlative(t)]
+    if not superlatives:
+        return None
+
+    node = superlatives[0]
+    # Bounded by the sentence: doc roots are their own head in spaCy, so the
+    # `node.head is node` test is the loop's terminator, not a guard against a
+    # cycle that cannot occur.
+    while True:
+        if node.pos_ == "NOUN":
+            return node.text.lower()
+        if node.head is node:
+            return None
+        node = node.head
+
+
 def build_predicate_query(fact: str) -> str | None:
     """
     A query for the CATEGORY a superlative claim ranks within, not for its subject.
@@ -706,10 +865,7 @@ def build_predicate_query(fact: str) -> str | None:
     """
     doc = NLP(fact)
 
-    superlatives = [
-        t for t in doc
-        if t.tag_ in _SUPERLATIVE_TAGS or t.lemma_.lower() in _SUPERLATIVE_LEMMAS
-    ]
+    superlatives = [t for t in doc if is_superlative(t)]
     if not superlatives:
         return None
 
@@ -723,10 +879,75 @@ def build_predicate_query(fact: str) -> str | None:
 
     start = min(t.i for t in superlatives)
 
+    # THE SUPERLATIVE MARKER WAS BEING DELETED FROM THE QUERY THAT DEPENDS ON IT.
+    #
+    # English marks a superlative two ways. An INFLECTED superlative carries it
+    # in the adjective ('largest', 'earliest', 'tallest'); an ANALYTIC one uses a
+    # separate adverb ('most gigantic', 'most expansive', 'least developed').
+    # Roughly, adjectives of one or two syllables inflect and longer ones take
+    # 'most' — so the analytic form covers the longer, more technical half of the
+    # vocabulary, which is the half encyclopedic prose is written in.
+    #
+    # Measured, en_core_web_sm on "the most expansive ... zone":
+    #
+    #     most        tag=RBS  pos=ADV  is_stop=True
+    #     expansive   tag=JJ   pos=ADJ  is_stop=False
+    #
+    # 'largest' is JJS/ADJ/not-stop and passes the POS whitelist below. 'most' is
+    # stopped by `is_stop` one line earlier, and the whitelist would have
+    # excluded it anyway for being ADV — two independent reasons, either one
+    # sufficient. Observed output:
+    #
+    #     "the most gigantic creature ... in history"
+    #         -> 'gigantic creature history'
+    #     "the most expansive subtropical arid zone on the planet"
+    #         -> 'expansive subtropical arid zone planet'
+    #
+    # NEITHER QUERY ASKS FOR A RECORD. is_superlative accepts RBS (it is in
+    # _SUPERLATIVE_TAGS, and the comment there names 'most' explicitly), so the
+    # claim IS routed down the superlative path — and then handed a query with
+    # the ranking removed. program._handle_question builds "What is the
+    # expansive subtropical arid zone planet?", a question no superlative
+    # appears in, and _handle_match compares the subject against whatever that
+    # returns. Same class of defect as the '10 1869 Promontory Summit Utah'
+    # query: a malformed question answered confidently.
+    #
+    # NOTHING BELOW CATCHES IT, because both guards test the query's SHAPE and
+    # the damage is to its MEANING. `len(keep) < 2` sees five tokens.
+    # `has_category_noun` sees 'arid', 'zone' and 'planet'. The query is
+    # well-formed by every test this function applies; it simply no longer
+    # ranks anything.
+    #
+    # NOT A GAP IN _SUPERLATIVE_LEMMAS. That set is read in exactly one place
+    # (is_superlative, below) and is a fallback for what the TAGGER misses.
+    # Measured: is_superlative('most') was already True via _SUPERLATIVE_TAGS,
+    # so adding 'most' to the lemma set changes nothing — detection was never
+    # the broken half. The defect is that this loop discards a token the
+    # detector had already accepted.
+    superlative_indices = {t.i for t in superlatives}
+
     keep = []
+    has_category_noun = False
     for token in doc[start:]:
         if token.i in subject_indices or token.is_punct or token.is_space:
             continue
+
+        # Kept unconditionally: the marker is the one word the query cannot do
+        # without. This cannot change behaviour for inflected superlatives —
+        # those already reach `keep` through the ADJ branch below, and the
+        # `continue` prevents a second append.
+        if token.i in superlative_indices:
+            keep.append(token.text)
+            # Preserved from the general branch. A superlative lemma tagged NOUN
+            # ('the only', 'the original') used to satisfy the category check,
+            # and silently withdrawing that would start rejecting claims this
+            # function previously accepted.
+            if token.pos_ == "NOUN":
+                has_category_noun = True
+            if len(keep) >= _MAX_PREDICATE_TOKENS:
+                break
+            continue
+
         if token.is_stop or token.lemma_.lower() in _FRAMING_LEMMAS:
             continue
         # Keep content words only. Adjectives matter here as much as nouns —
@@ -734,12 +955,39 @@ def build_predicate_query(fact: str) -> str | None:
         # the category, and dropping them would query 'settlement United States'.
         if token.pos_ in ("NOUN", "PROPN", "ADJ", "NUM"):
             keep.append(token.text)
+            # A COMMON noun, specifically. The category a superlative ranks
+            # within is always a common noun — settlement, river, building — and
+            # never a name: nothing is "the earliest Utah".
+            if token.pos_ == "NOUN":
+                has_category_noun = True
         if len(keep) >= _MAX_PREDICATE_TOKENS:
             break
 
     if len(keep) < 2:
         # A single surviving word is the superlative alone ('the tallest'), which
         # names no category and would retrieve a disambiguation page.
+        return None
+
+    # NO CATEGORY NOUN, NO QUERY.
+    #
+    # A superlative ranks members of a CLASS, so the query has to name that
+    # class or it is not asking the question. Observed when 'First' inside a
+    # proper name was mistaken for a superlative:
+    #
+    #     predicate query: '10 1869 Promontory Summit Utah'
+    #
+    # A date and a place, ranking nothing. The Question handler was asked which
+    # entity holds that distinction and answered 'Promontory Summit', which is
+    # the only sane reply to an insane question.
+    #
+    # is_superlative now prevents that particular trigger, but the check belongs
+    # here too: any future path that produces a category-less query should be
+    # stopped before it reaches retrieval, not after. It also closes a gap in
+    # program._answer_is_right_kind, whose type check FAILS OPEN when the query
+    # has no type word — correct for a well-formed query, useless for this one.
+    if not has_category_noun:
+        print(f"[NER] Superlative-looking claim, but the predicate names no "
+              f"category ({keep}) — no predicate query built.")
         return None
 
     query = _sanitize_query(" ".join(keep))
@@ -819,39 +1067,17 @@ def fallback_keyword_extraction(fact: str) -> str:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# STEP 5 — Pipeline Integration Engine
-# ─────────────────────────────────────────────────────────────────────────────
-def extract_query(fact: str) -> str:
-    """
-    Executes the comprehensive Named Entity Query Extraction pipeline.
-    
-    Execution Flow:
-    [Atomic Fact input] -> extract_entities() -> filter_entities() -> build_query()
-                                                                          |
-                                                      (If Query is Empty) v
-                                                           fallback_keyword_extraction()
-    """
-    print(f"\n[NER] Processing atomic unit: '{fact}'")
-
-    entities = extract_entities(fact)
-    filtered = filter_entities(entities)
-    query    = build_query(filtered, fact)
-
-    # Trigger fallback logic if entity structures yield an empty sequence
-    if query is None:
-        print("[NER] Structural resolution failed. Triggering semantic keyword fallback extraction.")
-        query = fallback_keyword_extraction(fact)
-
-    print(f"[NER] Final synthesized query: '{query}'")
-    return query
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# STEP 6 — Multi-Query Extraction (used by retriever.fetch)
+# STEP 5 — Multi-Query Extraction (used by retriever.fetch)
 # ─────────────────────────────────────────────────────────────────────────────
 def extract_queries(fact: str, max_queries: int = 3) -> list[str]:
     """
-    Multi-query variant of extract_query() for robust retrieval.
+    The Named Entity Query Extraction pipeline: the queries retrieval runs.
+
+    Execution Flow:
+    [Atomic Fact] -> extract_entities() -> filter_entities() -> build_query()
+                                                                     |
+                                                 (If Query is Empty) v
+                                                      fallback_keyword_extraction()
 
     Single-query retrieval has a brittle failure mode: the query anchors on
     the top-2 priority entities, so ONE hallucinated or mis-typed entity
@@ -862,7 +1088,7 @@ def extract_queries(fact: str, max_queries: int = 3) -> list[str]:
     means at least one query still lands on the right article.
 
     Returns (deduplicated, priority order):
-        1. The combined top-2 entity query (same as extract_query)
+        1. The combined top-2 entity query
         2. One standalone query per top-2 entity — date entities excluded,
            since a bare "1889" retrieves the year article (pure noise)
         3. Keyword fallback if nothing else was produced

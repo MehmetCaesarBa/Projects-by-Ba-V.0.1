@@ -128,6 +128,67 @@ def test_match_returns_nei_without_an_answer():
     assert prog._handle_match(None, "Jamestown")[0] == "NOT ENOUGH INFO"
 
 
+# ── Tier 2: shared head noun, compared modifier sets ─────────────────────────
+def test_match_supports_a_less_specific_name_for_the_same_entity():
+    """
+    THE OBSERVED NEAR-MISS. Asked for the largest land animal, the evidence
+    said 'African elephant' while the claim said 'African bush elephant'.
+    Neither string contains the other, so the old substring-only Match
+    returned REFUTES on a true claim.
+
+    Same head ('elephant'), and {african} is contained in {african, bush}:
+    one name is a narrower label for the same animal.
+    """
+    for answer, subject in [
+        ("African elephant", "African bush elephant"),
+        ("African bush elephant", "African elephant"),
+    ]:
+        label, rationale = prog._handle_match(answer, subject)
+        assert label == "SUPPORTS", (answer, subject, rationale)
+
+
+def test_match_refutes_a_different_member_of_the_same_category():
+    """
+    The counter-case that stops tier 2 from being merely permissive. Same head
+    ('elephant'), but {asian} and {african} are disjoint — two different
+    animals, so the superlative claim is genuinely refuted.
+
+    No similarity score separates this from the pair above: GloVe rates this
+    0.830 and the same-entity pair 0.667-0.932, and edit distance inverts them
+    outright. Set containment is what makes the distinction categorical.
+    """
+    for answer, subject in [
+        ("Asian elephant", "African bush elephant"),
+        ("Asian elephant", "African elephant"),
+        ("Amazon River", "Nile River"),
+    ]:
+        label, _ = prog._handle_match(answer, subject)
+        assert label == "REFUTES", (answer, subject)
+
+
+def test_match_refutes_when_the_heads_differ():
+    """Different kinds of thing entirely — tier 3, unchanged behaviour."""
+    assert prog._handle_match("Blue whale", "African bush elephant")[0] == "REFUTES"
+
+
+def test_containment_wins_over_the_head_rule():
+    """
+    Tier 1 must run first. 'Jamestown' and 'the Jamestown settlement' have
+    DIFFERENT heads ('jamestown' vs 'settlement'), so the head rule alone
+    would split them; containment catches them before tier 2 is reached.
+    """
+    assert prog._handle_match("Jamestown", "the Jamestown settlement")[0] == "SUPPORTS"
+    assert prog._handle_match("Everest", "Mount Everest")[0] == "SUPPORTS"
+    assert prog._handle_match("Nile", "Nile River")[0] == "SUPPORTS"
+
+
+def test_head_and_modifiers_splits_a_name():
+    assert prog._head_and_modifiers("African bush elephant") == (
+        "elephant", {"african", "bush"}
+    )
+    assert prog._head_and_modifiers("Jamestown") == ("jamestown", set())
+
+
 # ═════════════════════════════════════════════════════════════════════════════
 # Compare — arithmetic in Python, not in the model
 # ═════════════════════════════════════════════════════════════════════════════
