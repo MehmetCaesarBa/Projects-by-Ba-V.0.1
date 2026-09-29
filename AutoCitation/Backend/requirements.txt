@@ -1,7 +1,0 @@
-fastapi
-uvicorn[standard]
-requests
-langchain-community
-wikipedia
-spacy
-pydantic
